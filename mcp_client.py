@@ -320,3 +320,28 @@ Do not add any explanation.
         )
 
     return destination
+
+
+async def aextract_destination(query: str) -> str:
+    prompt = f"""
+Extract only the destination city or country from the travel request.
+
+Travel request:
+{query}
+
+Return only the destination name.
+Do not add any explanation.
+"""
+
+    response = await llm.ainvoke(prompt)
+
+    destination = str(
+        response.content
+    ).strip()
+
+    if not destination:
+        raise ValueError(
+            "The destination could not be extracted."
+        )
+
+    return destination

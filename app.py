@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 import traceback
 
@@ -8,23 +9,33 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from backend import run_travel_agent, resume_travel_agent
-
-# This is kept from the original project to allow the existing synchronous
-# agent functions to call async MCP helpers inside FastAPI.
-import nest_asyncio
-
-nest_asyncio.apply()
+from backend import (
+    close_travel_graph,
+    init_travel_graph,
+    resume_travel_agent,
+    run_travel_agent,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_travel_graph()
+    try:
+        yield
+    finally:
+        await close_travel_graph()
+
 
 app = FastAPI(
     title="TripMate AI",
     description=(
-        "LangGraph Multi-Agent Travel Planner with Supervisor, Guardrails, "
-        "Human-in-the-Loop, and FastAPI Frontend"
+        "LangGraph Hybrid Multi-Agent Travel Planner with Supervisor, "
+        "Guardrails, Human-in-the-Loop, and FastAPI Frontend"
     ),
-    version="2.0.0",
+    version="2.1.0",
+    lifespan=lifespan,
 )
 
 app.mount(
@@ -70,7 +81,7 @@ async def travel_planner(request_data: TravelRequest):
                 },
             )
 
-        result = run_travel_agent(
+        result = await run_travel_agent(
             user_input=user_message,
             thread_id=request_data.thread_id,
         )
@@ -107,7 +118,7 @@ async def approve_travel_plan(request_data: ApprovalRequest):
                 },
             )
 
-        result = resume_travel_agent(
+        result = await resume_travel_agent(
             thread_id=request_data.thread_id,
             approved=request_data.approved,
             feedback=request_data.feedback,

@@ -6,35 +6,34 @@ load_dotenv()
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-from typing import Any, TypedDict, Annotated
+import json
 import operator
 import uuid
-import asyncio
-import json
-import psycopg
-from psycopg.rows import dict_row
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.types import Command, interrupt
+from typing import Annotated, Any, Literal, TypedDict
+
 from langchain_core.messages import (
+    AIMessage,
     AnyMessage,
     HumanMessage,
-    AIMessage,
     SystemMessage,
 )
 from langchain_groq import ChatGroq
-
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, Send, interrupt
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from mcp_client import (
-    tavily_mcp_search,
+    aextract_destination,
     aviation_mcp_call,
-    extract_destination,
     forecast_mcp_search,
+    tavily_mcp_search,
     weather_mcp_search,
 )
 
 
-def get_database_url():
+def get_database_url() -> str:
     database_url = os.getenv("DATABASE_URL")
 
     if not database_url:
@@ -55,54 +54,56 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
 
+
 # =========================
-# LLM - original model kept
+# LLM
 # =========================
 llm = ChatGroq(
     model="llama-3.3-70b-versatile",
     api_key=GROQ_API_KEY,
 )
 
+
 # =========================
-# State - original fields kept, new control fields added
+# State
 # =========================
 class TravelState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], operator.add]
     user_query: str
 
-    # Supervisor + guardrail state
+    # Supervisor + guardrail + intent state
     guardrail_allowed: bool
     guardrail_reason: str
+    planning_mode: Literal["plan", "lookup"]
     selected_agents: list[str]
     trip_constraints: dict[str, Any]
     supervisor_reasoning: str
 
-    # Original specialist results
+    # Specialist gatherer results
     flight_results: str
     hotel_results: str
     weather_results: str
-    itinerary: str
 
-    # New budget + HITL state
+    # Synthesis + HITL state
     budget_results: str
+    itinerary: str
     approval_request: str
     approved: bool
     human_feedback: str
     final_response: str
 
-    llm_calls: int
+    # Reducer-backed counter so parallel branches can increment safely
+    llm_calls: Annotated[int, operator.add]
 
 
 # =========================
 # Shared helpers
 # =========================
-KNOWN_AGENTS = {
+GATHER_AGENTS = [
     "flight_agent",
     "hotel_agent",
     "weather_agent",
-    "budget_agent",
-    "itinerary_agent",
-}
+]
 
 AGENT_ORDER = [
     "flight_agent",
@@ -112,9 +113,11 @@ AGENT_ORDER = [
     "itinerary_agent",
 ]
 
+KNOWN_AGENTS = set(AGENT_ORDER)
 
-def _llm_text(system_prompt: str, user_prompt: str) -> str:
-    response = llm.invoke(
+
+async def _llm_text(system_prompt: str, user_prompt: str) -> str:
+    response = await llm.ainvoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
@@ -146,11 +149,11 @@ def _empty_constraints() -> dict[str, Any]:
 
 
 # =========================
-# Supervisor Agent + Input Guardrail
+# Supervisor Agent + Input Guardrail + Intent Classifier
 # =========================
-def supervisor_agent(state: TravelState):
+async def supervisor_agent(state: TravelState):
     query = state["user_query"]
-    llm_calls = state.get("llm_calls", 0)
+    llm_calls_delta = 0
 
     guardrail_prompt = f"""
 Determine whether the following request belongs to travel planning or travel
@@ -172,9 +175,9 @@ User request:
 """
 
     # Fail open on parser/model errors so a temporary JSON-format issue does not
-    # break the original travel-planning behavior.
+    # break valid travel requests.
     try:
-        guardrail_raw = _llm_text(
+        guardrail_raw = await _llm_text(
             "You are the input guardrail for a travel-planning application. "
             "Return strict JSON only.",
             guardrail_prompt,
@@ -182,7 +185,7 @@ User request:
         guardrail_result = _json_from_llm(guardrail_raw)
         allowed = bool(guardrail_result.get("allowed", True))
         guardrail_reason = str(guardrail_result.get("reason", "")).strip()
-        llm_calls += 1
+        llm_calls_delta += 1
     except Exception as exc:
         print(f"Guardrail fallback used: {exc}")
         allowed = True
@@ -197,27 +200,33 @@ User request:
         return {
             "guardrail_allowed": False,
             "guardrail_reason": reason,
+            "planning_mode": "lookup",
             "selected_agents": [],
             "trip_constraints": _empty_constraints(),
             "supervisor_reasoning": reason,
             "final_response": reason,
             "messages": [AIMessage(content=f"Guardrail blocked request: {reason}")],
-            "llm_calls": llm_calls,
+            "llm_calls": llm_calls_delta,
         }
 
     supervisor_prompt = f"""
 You are the supervisor of a multi-agent travel-planning system.
-Choose only the specialist agents needed for the request.
+Classify the user's intent and choose only the specialist agents needed.
+
+Planning modes:
+- "lookup": The user is asking for specific travel information only (e.g., only flights, airlines, airports, weather forecast, hotel recommendations, or a quick cost check) without asking for a trip plan or day-by-day itinerary.
+- "plan": The user wants a trip plan, multi-day itinerary, or comprehensive end-to-end travel planning.
 
 Available agents:
 - flight_agent: flights, airports, airlines, routes, airfare, or booking advice
 - hotel_agent: hotels, accommodation, neighborhoods, or places to stay
 - weather_agent: weather, climate, season, forecast, or packing advice
 - budget_agent: cost, affordability, price limits, or budget feasibility
-- itinerary_agent: creates the integrated travel plan and must always be included
+- itinerary_agent: creates a day-by-day draft travel plan for human approval (only include when planning_mode is "plan")
 
 Return strict JSON only using this schema:
 {{
+  "planning_mode": "plan",
   "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
   "trip_constraints": {{
     "destination": "",
@@ -235,20 +244,31 @@ User request:
 """
 
     try:
-        supervisor_raw = _llm_text(
+        supervisor_raw = await _llm_text(
             "You route work to travel specialist agents. Return strict JSON only.",
             supervisor_prompt,
         )
         parsed = _json_from_llm(supervisor_raw)
+        raw_mode = str(parsed.get("planning_mode", "plan")).strip().lower()
+        planning_mode: Literal["plan", "lookup"] = (
+            "lookup" if raw_mode == "lookup" else "plan"
+        )
+
         requested_agents = parsed.get("selected_agents", [])
         selected_agents = [
-            name for name in AGENT_ORDER
+            name
+            for name in AGENT_ORDER
             if name in requested_agents and name in KNOWN_AGENTS
         ]
 
-        # The itinerary agent integrates whichever specialist results were selected.
-        if "itinerary_agent" not in selected_agents:
-            selected_agents.append("itinerary_agent")
+        if planning_mode == "plan":
+            if "itinerary_agent" not in selected_agents:
+                selected_agents.append("itinerary_agent")
+        else:
+            # Decouple lookup queries from draft itinerary & HITL approval.
+            selected_agents = [
+                name for name in selected_agents if name != "itinerary_agent"
+            ]
 
         constraints = _empty_constraints()
         parsed_constraints = parsed.get("trip_constraints", {})
@@ -256,32 +276,37 @@ User request:
             constraints.update(parsed_constraints)
 
         reasoning = str(parsed.get("reasoning", "")).strip()
-        llm_calls += 1
+        llm_calls_delta += 1
     except Exception as exc:
         print(f"Supervisor fallback used: {exc}")
-        # Original workflow behavior is preserved as the fallback.
+        planning_mode = "plan"
         selected_agents = AGENT_ORDER.copy()
         constraints = _empty_constraints()
         reasoning = (
-            "Supervisor parsing failed, so the original full travel workflow "
+            "Supervisor parsing failed, so the full travel planning workflow "
             "was selected as a safe fallback."
         )
 
     return {
         "guardrail_allowed": True,
         "guardrail_reason": guardrail_reason,
+        "planning_mode": planning_mode,
         "selected_agents": selected_agents,
         "trip_constraints": constraints,
         "supervisor_reasoning": reasoning,
-        "messages": [AIMessage(content="Supervisor created the agent plan.")],
-        "llm_calls": llm_calls,
+        "messages": [
+            AIMessage(
+                content=f"Supervisor routed request in '{planning_mode}' mode."
+            )
+        ],
+        "llm_calls": llm_calls_delta,
     }
 
 
 # =========================
 # Guardrail blocked response
 # =========================
-def guardrail_blocked_agent(state: TravelState):
+async def guardrail_blocked_agent(state: TravelState):
     reason = state.get("final_response") or state.get("guardrail_reason") or (
         "This request was blocked by the travel input guardrail."
     )
@@ -292,7 +317,7 @@ def guardrail_blocked_agent(state: TravelState):
 
 
 # =========================
-# Flight Agent - original behavior kept
+# Parallel Gatherer Agents
 # =========================
 FLIGHT_AGENT_PROMPT = """
 You are a travel flight expert.
@@ -319,16 +344,14 @@ Return concise travel guidance.
 """
 
 
-def flight_agent(state: TravelState):
+async def flight_agent(state: TravelState):
     print("\nINSIDE FLIGHT AGENT\n")
     query = state["user_query"]
+    llm_calls_delta = 0
 
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
-
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
+        airports = await aviation_mcp_call("list_airports")
+        airlines = await aviation_mcp_call("list_airlines")
 
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
@@ -336,44 +359,34 @@ def flight_agent(state: TravelState):
             airline_data=str(airlines)[:3000],
         )
 
-        response = llm.invoke(
+        response = await llm.ainvoke(
             [
                 SystemMessage(content="You are an expert travel flight planner."),
                 HumanMessage(content=prompt),
             ]
         )
-        flight_data = response.content
+        flight_data = str(response.content)
+        llm_calls_delta += 1
     except Exception as exc:
         flight_data = f"Flight information unavailable: {exc}"
 
     return {
         "flight_results": flight_data,
         "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": llm_calls_delta,
     }
 
 
-# =========================
-# Hotel Agent - original behavior kept
-# =========================
-def hotel_agent(state: TravelState):
-    query = (
-        f"Best hotels for "
-        f"{state['user_query']}"
-    )
+async def hotel_agent(state: TravelState):
+    query = f"Best hotels for {state['user_query']}"
 
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
-        )
-
+        hotel_results = await tavily_mcp_search(query)
     except Exception as exc:
         print(
-            f"HOTEL AGENT MCP ERROR: "
-            f"{type(exc).__name__}: {exc}",
+            f"HOTEL AGENT MCP ERROR: {type(exc).__name__}: {exc}",
             flush=True,
         )
-
         hotel_results = (
             "Live hotel search is temporarily unavailable. "
             "Provide general accommodation and neighborhood "
@@ -382,34 +395,22 @@ def hotel_agent(state: TravelState):
         )
 
     return {
-        "hotel_results": hotel_results,
-        "messages": [
-            AIMessage(
-                content="Hotel information processed."
-            )
-        ],
-        "llm_calls": (
-            state.get("llm_calls", 0) + 1
-        ),
+        "hotel_results": str(hotel_results),
+        "messages": [AIMessage(content="Hotel information processed.")],
     }
 
 
-# =========================
-# Weather Agent - original behavior kept
-# =========================
-def weather_agent(state: TravelState):
-    city = extract_destination(
-        state["user_query"]
-    )
+async def weather_agent(state: TravelState):
+    llm_calls_delta = 0
+    try:
+        city = await aextract_destination(state["user_query"])
+        llm_calls_delta += 1
+    except Exception:
+        city = state.get("trip_constraints", {}).get("destination", "") or "the destination"
 
     try:
-        weather_data = asyncio.run(
-            weather_mcp_search(city)
-        )
-
-        forecast_data = asyncio.run(
-            forecast_mcp_search(city)
-        )
+        weather_data = await weather_mcp_search(city)
+        forecast_data = await forecast_mcp_search(city)
 
         weather_results = f"""
 Current Weather:
@@ -418,14 +419,11 @@ Current Weather:
 Forecast:
 {forecast_data}
 """
-
     except Exception as exc:
         print(
-            f"WEATHER AGENT MCP ERROR: "
-            f"{type(exc).__name__}: {exc}",
+            f"WEATHER AGENT MCP ERROR: {type(exc).__name__}: {exc}",
             flush=True,
         )
-
         weather_results = (
             f"Live weather information for {city} "
             "is temporarily unavailable. Give general "
@@ -435,18 +433,23 @@ Forecast:
 
     return {
         "weather_results": weather_results,
-        "messages": [
-            AIMessage(
-                content="Weather information processed."
-            )
-        ],
+        "messages": [AIMessage(content="Weather information processed.")],
+        "llm_calls": llm_calls_delta,
     }
 
 
 # =========================
-# Budget Agent - new specialist
+# Fan-in Barrier
 # =========================
-def budget_agent(state: TravelState):
+async def synthesis_router(state: TravelState):
+    """Synchronization barrier after parallel gatherer nodes."""
+    return {}
+
+
+# =========================
+# Sequential Synthesis & HITL Agents
+# =========================
+async def budget_agent(state: TravelState):
     prompt = f"""
 Analyze whether this trip is realistic for the user's budget.
 
@@ -474,7 +477,7 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = llm.invoke(
+    response = await llm.ainvoke(
         [
             SystemMessage(content="You are a practical travel budget analyst."),
             HumanMessage(content=prompt),
@@ -482,16 +485,26 @@ If exact live prices are unavailable, clearly label estimates as approximate.
     )
 
     return {
-        "budget_results": response.content,
+        "budget_results": str(response.content),
         "messages": [AIMessage(content="Budget assessment generated.")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": 1,
     }
 
 
-# =========================
-# Itinerary Agent - original behavior extended with selected results
-# =========================
-def itinerary_agent(state: TravelState):
+async def itinerary_agent(state: TravelState):
+    prior_draft = state.get("itinerary", "")
+    feedback = state.get("human_feedback", "").strip()
+
+    revision_block = ""
+    if prior_draft and feedback:
+        revision_block = f"""
+Previous Draft Itinerary:
+{prior_draft}
+
+Human Revision Feedback (MUST be applied):
+{feedback}
+"""
+
     prompt = f"""
 Create a complete travel itinerary.
 
@@ -512,12 +525,12 @@ Weather Results:
 
 Budget Results:
 {state.get('budget_results', '')}
-
+{revision_block}
 Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
 """
 
-    response = llm.invoke(
+    response = await llm.ainvoke(
         [
             SystemMessage(content="You are an expert travel planner."),
             HumanMessage(content=prompt),
@@ -530,17 +543,14 @@ Create a clear draft that is ready for human review.
     )
 
     return {
-        "itinerary": response.content,
+        "itinerary": str(response.content),
         "approval_request": approval_request,
         "messages": [AIMessage(content="Draft itinerary created for human review.")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": 1,
     }
 
 
-# =========================
-# Human-in-the-Loop approval
-# =========================
-def human_approval_agent(state: TravelState):
+async def human_approval_agent(state: TravelState):
     # Do not wrap interrupt() in try/except. LangGraph uses it to pause execution.
     review = interrupt(
         {
@@ -566,21 +576,45 @@ def human_approval_agent(state: TravelState):
     }
 
 
-# =========================
-# Final Response Agent - original format kept, HITL feedback added
-# =========================
-def final_agent(state: TravelState):
-    if state.get("approved", False):
+async def final_agent(state: TravelState):
+    planning_mode = state.get("planning_mode", "plan")
+
+    if planning_mode == "lookup":
+        final_prompt = f"""
+Answer the user's specific travel inquiry directly using the gathered results.
+Only include sections that are relevant to what the user asked—do NOT invent a
+multi-day itinerary or unrelated sections if they were not requested.
+
+User Request:
+{state['user_query']}
+
+Trip Constraints:
+{state.get('trip_constraints', {})}
+
+Flight Information:
+{state.get('flight_results', '')}
+
+Hotel Information:
+{state.get('hotel_results', '')}
+
+Weather Information:
+{state.get('weather_results', '')}
+
+Budget Analysis:
+{state.get('budget_results', '')}
+
+Important:
+- Be clear, concise, and practical.
+- Mention when live pricing or real-time availability is unavailable.
+"""
+    else:
         review_instruction = (
             "The user approved the draft. Preserve its decisions while polishing it."
+            if state.get("approved", False)
+            else f"Incorporate this feedback: {state.get('human_feedback', '')}"
         )
-    else:
-        review_instruction = f"""
-The user requested a revision. Apply this feedback carefully:
-{state.get('human_feedback', '') or 'Improve the draft before finalizing it.'}
-"""
 
-    final_prompt = f"""
+        final_prompt = f"""
 Generate the final travel response for the user.
 
 Human Review:
@@ -604,7 +638,7 @@ Weather:
 Budget Analysis:
 {state.get('budget_results', '')}
 
-Draft Itinerary:
+Approved Draft Itinerary:
 {state.get('itinerary', '')}
 
 Format the final answer beautifully using these sections:
@@ -620,11 +654,9 @@ Important:
 - Be clear and practical.
 - Mention that live flight APIs may not provide ticket prices when pricing is unavailable.
 - Include weather-based travel advice.
-- Keep the response useful for real travel planning.
-- Incorporate the human feedback when revision was requested.
 """
 
-    response = llm.invoke(
+    response = await llm.ainvoke(
         [
             SystemMessage(
                 content="You are a professional AI travel booking assistant."
@@ -634,105 +666,174 @@ Important:
     )
 
     return {
-        "final_response": response.content,
+        "final_response": str(response.content),
         "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": 1,
     }
 
 
 # =========================
-# Dynamic Supervisor Routing
+# Hybrid Routing Logic
 # =========================
-ROUTE_MAP = {
-    "guardrail_blocked": "guardrail_blocked",
-    "flight_agent": "flight_agent",
-    "hotel_agent": "hotel_agent",
-    "weather_agent": "weather_agent",
-    "budget_agent": "budget_agent",
-    "itinerary_agent": "itinerary_agent",
-}
-
-
-def _selected_agents(state: TravelState) -> list[str]:
-    selected = state.get("selected_agents", [])
-    return [agent for agent in AGENT_ORDER if agent in selected]
-
-
-def route_from_supervisor(state: TravelState) -> str:
+def route_from_supervisor(state: TravelState) -> str | list[Send]:
     if not state.get("guardrail_allowed", True):
         return "guardrail_blocked"
 
-    selected = _selected_agents(state)
-    return selected[0] if selected else "itinerary_agent"
+    selected = state.get("selected_agents", [])
+    gatherers = [agent for agent in GATHER_AGENTS if agent in selected]
+
+    if gatherers:
+        return [Send(agent, state) for agent in gatherers]
+
+    return "synthesis_router"
 
 
-def route_after_agent(current_agent: str):
-    def route(state: TravelState) -> str:
-        selected = _selected_agents(state)
-        current_index = AGENT_ORDER.index(current_agent)
+def route_after_gather(state: TravelState) -> str:
+    selected = state.get("selected_agents", [])
+    if "budget_agent" in selected:
+        return "budget_agent"
 
-        for next_agent in AGENT_ORDER[current_index + 1 :]:
-            if next_agent in selected:
-                return next_agent
-
+    if state.get("planning_mode", "plan") == "plan" or "itinerary_agent" in selected:
         return "itinerary_agent"
 
-    return route
+    return "final_agent"
+
+
+def route_after_budget(state: TravelState) -> str:
+    selected = state.get("selected_agents", [])
+    if state.get("planning_mode", "plan") == "plan" or "itinerary_agent" in selected:
+        return "itinerary_agent"
+
+    return "final_agent"
+
+
+def route_after_approval(state: TravelState) -> str:
+    if state.get("approved", False):
+        return "final_agent"
+    return "itinerary_agent"
 
 
 # =========================
 # Build Graph
 # =========================
-graph = StateGraph(TravelState)
+def build_travel_graph() -> StateGraph:
+    builder = StateGraph(TravelState)
 
-graph.add_node("supervisor", supervisor_agent)
-graph.add_node("guardrail_blocked", guardrail_blocked_agent)
-graph.add_node("flight_agent", flight_agent)
-graph.add_node("hotel_agent", hotel_agent)
-graph.add_node("weather_agent", weather_agent)
-graph.add_node("budget_agent", budget_agent)
-graph.add_node("itinerary_agent", itinerary_agent)
-graph.add_node("human_approval", human_approval_agent)
-graph.add_node("final_agent", final_agent)
+    builder.add_node("supervisor", supervisor_agent)
+    builder.add_node("guardrail_blocked", guardrail_blocked_agent)
+    builder.add_node("flight_agent", flight_agent)
+    builder.add_node("hotel_agent", hotel_agent)
+    builder.add_node("weather_agent", weather_agent)
+    builder.add_node("synthesis_router", synthesis_router)
+    builder.add_node("budget_agent", budget_agent)
+    builder.add_node("itinerary_agent", itinerary_agent)
+    builder.add_node("human_approval", human_approval_agent)
+    builder.add_node("final_agent", final_agent)
 
-graph.add_edge(START, "supervisor")
-graph.add_conditional_edges("supervisor", route_from_supervisor, ROUTE_MAP)
+    builder.add_edge(START, "supervisor")
 
-graph.add_conditional_edges(
-    "flight_agent", route_after_agent("flight_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "hotel_agent", route_after_agent("hotel_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "weather_agent", route_after_agent("weather_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "budget_agent", route_after_agent("budget_agent"), ROUTE_MAP
-)
+    builder.add_conditional_edges(
+        "supervisor",
+        route_from_supervisor,
+        {
+            "guardrail_blocked": "guardrail_blocked",
+            "flight_agent": "flight_agent",
+            "hotel_agent": "hotel_agent",
+            "weather_agent": "weather_agent",
+            "synthesis_router": "synthesis_router",
+        },
+    )
 
-graph.add_edge("itinerary_agent", "human_approval")
-graph.add_edge("human_approval", "final_agent")
-graph.add_edge("final_agent", END)
-graph.add_edge("guardrail_blocked", END)
+    # Parallel gatherers converge at synthesis_router
+    builder.add_edge("flight_agent", "synthesis_router")
+    builder.add_edge("hotel_agent", "synthesis_router")
+    builder.add_edge("weather_agent", "synthesis_router")
+
+    builder.add_conditional_edges(
+        "synthesis_router",
+        route_after_gather,
+        {
+            "budget_agent": "budget_agent",
+            "itinerary_agent": "itinerary_agent",
+            "final_agent": "final_agent",
+        },
+    )
+
+    builder.add_conditional_edges(
+        "budget_agent",
+        route_after_budget,
+        {
+            "itinerary_agent": "itinerary_agent",
+            "final_agent": "final_agent",
+        },
+    )
+
+    builder.add_edge("itinerary_agent", "human_approval")
+
+    builder.add_conditional_edges(
+        "human_approval",
+        route_after_approval,
+        {
+            "final_agent": "final_agent",
+            "itinerary_agent": "itinerary_agent",
+        },
+    )
+
+    builder.add_edge("final_agent", END)
+    builder.add_edge("guardrail_blocked", END)
+
+    return builder
+
+
+graph = build_travel_graph()
 
 # =========================
-# PostgreSQL Checkpointer - original persistence kept
+# Async PostgreSQL Checkpointer Lifecycle
 # =========================
-DATABASE_URL = get_database_url()
-_conn = psycopg.connect(
-    DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row,
-)
-checkpointer = PostgresSaver(_conn)
-checkpointer.setup()
+_pool: AsyncConnectionPool | None = None
+_checkpointer: AsyncPostgresSaver | None = None
+travel_graph = None
 
-travel_graph = graph.compile(checkpointer=checkpointer)
+
+async def init_travel_graph():
+    """Initialize the async PostgreSQL pool, checkpointer, and compiled graph."""
+    global _pool, _checkpointer, travel_graph
+
+    if travel_graph is not None:
+        return travel_graph
+
+    database_url = get_database_url()
+    _pool = AsyncConnectionPool(
+        conninfo=database_url,
+        kwargs={
+            "autocommit": True,
+            "row_factory": dict_row,
+        },
+        open=False,
+    )
+    await _pool.open()
+
+    _checkpointer = AsyncPostgresSaver(_pool)
+    await _checkpointer.setup()
+
+    travel_graph = graph.compile(checkpointer=_checkpointer)
+    return travel_graph
+
+
+async def close_travel_graph():
+    """Close the async PostgreSQL connection pool on shutdown."""
+    global _pool, _checkpointer, travel_graph
+
+    if _pool is not None:
+        await _pool.close()
+
+    _pool = None
+    _checkpointer = None
+    travel_graph = None
 
 
 # =========================
-# FastAPI-facing helpers
+# FastAPI-facing async helpers
 # =========================
 def _interrupt_payload(result: dict[str, Any]) -> dict[str, Any] | None:
     interrupts = result.get("__interrupt__", [])
@@ -761,6 +862,7 @@ def _serialize_result(
     return {
         "thread_id": thread_id,
         "answer": answer,
+        "planning_mode": result.get("planning_mode", "plan"),
         "requires_approval": interrupt_payload is not None,
         "approval_request": (
             interrupt_payload.get("approval_request", "")
@@ -787,19 +889,22 @@ def _serialize_result(
     }
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None):
-    """Start a new travel-planning run and pause at human approval."""
+async def run_travel_agent(user_input: str, thread_id: str | None = None):
+    """Start a new travel-planning run; pauses at HITL only in 'plan' mode."""
+    compiled_graph = await init_travel_graph()
+
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
     config = {"configurable": {"thread_id": thread_id}}
 
-    result = travel_graph.invoke(
+    result = await compiled_graph.ainvoke(
         {
             "messages": [HumanMessage(content=user_input)],
             "user_query": user_input,
             "guardrail_allowed": True,
             "guardrail_reason": "",
+            "planning_mode": "plan",
             "selected_agents": [],
             "trip_constraints": _empty_constraints(),
             "supervisor_reasoning": "",
@@ -820,17 +925,19 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
     return _serialize_result(result, thread_id)
 
 
-def resume_travel_agent(
+async def resume_travel_agent(
     thread_id: str,
     approved: bool,
     feedback: str = "",
 ):
-    """Resume the paused LangGraph thread after human review."""
+    """Resume a paused LangGraph thread after human review."""
     if not thread_id:
         raise ValueError("thread_id is required to resume a travel plan.")
 
+    compiled_graph = await init_travel_graph()
     config = {"configurable": {"thread_id": thread_id}}
-    result = travel_graph.invoke(
+
+    result = await compiled_graph.ainvoke(
         Command(
             resume={
                 "approved": approved,
